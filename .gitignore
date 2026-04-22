@@ -1,0 +1,7 @@
+node_modules
+venv/
+node_modules/
+__pycache__/
+*.duckdb
+*.wal
+.env

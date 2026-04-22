@@ -1,0 +1,13 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+/* custom UI styles can go here */
+
+
+/* Optional custom global styles */
+body {
+  margin: 0;
+  padding: 0;
+  font-family: sans-serif;
+}
