@@ -1,7 +1,9 @@
-node_modules
-venv/
 node_modules/
+venv/
+.venv/
 __pycache__/
 *.duckdb
+*.duckdb.wal
 *.wal
 .env
+Data/ingres/place_mapping_progress.json

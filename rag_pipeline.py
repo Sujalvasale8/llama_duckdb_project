@@ -11,9 +11,9 @@ from sqlalchemy import (
 )
 
 # LlamaIndex
-from llama_index.llms.google_genai import GoogleGenAI
+from llama_index.llms.groq import Groq
 from llama_index.embeddings.huggingface import HuggingFaceEmbedding
-from llama_index.core import Settings, Document, VectorStoreIndex
+from llama_index.core import Settings, VectorStoreIndex
 from llama_index.core.query_engine import NLSQLTableQueryEngine, RouterQueryEngine
 from llama_index.core.tools import QueryEngineTool
 from llama_index.core.selectors import LLMSingleSelector
@@ -21,6 +21,10 @@ from llama_index.core import SQLDatabase
 
 import nest_asyncio
 nest_asyncio.apply()
+
+# Local modules
+import knowledge_base
+from trend_analysis import compute_trends
 
 # Globals
 _INITIALIZED = False
@@ -38,9 +42,9 @@ def _ensure_tables(engine):
     if not folder.exists():
         raise RuntimeError("❌ Folder data/ingres does NOT exist")
 
-    pattern = str(folder / "*.csv")
-    if not any(folder.glob("*.csv")):
-        raise RuntimeError("❌ No CSV files found in data/ingres/*.csv")
+    pattern = str(folder / "groundwater_*.csv")
+    if not any(folder.glob("groundwater_*.csv")):
+        raise RuntimeError("❌ No groundwater CSV files found in data/ingres/")
 
     with engine.begin() as conn:
         conn.execute(text("DROP TABLE IF EXISTS assessments;"))
@@ -49,9 +53,47 @@ def _ensure_tables(engine):
             SELECT * FROM read_csv_auto(
                 '{pattern}',
                 HEADER=TRUE,
-                UNION_BY_NAME=TRUE
+                UNION_BY_NAME=TRUE,
+                FILENAME=FALSE
             );
         """))
+
+        # Exclude place_mapping.csv from the glob — load it separately
+        mapping_path = Path("Data/ingres/place_mapping.csv")
+        if mapping_path.exists():
+            conn.execute(text("DROP TABLE IF EXISTS place_mapping;"))
+            conn.execute(text(f"""
+                CREATE TABLE place_mapping AS
+                SELECT * FROM read_csv_auto(
+                    '{mapping_path}',
+                    HEADER=TRUE
+                );
+            """))
+            map_count = conn.execute(text("SELECT COUNT(*) FROM place_mapping")).scalar()
+            print(f"📍 Loaded {map_count} place mappings (state/district)")
+
+            # Create materialized table joining assessments with place_mapping
+            conn.execute(text("DROP TABLE IF EXISTS assessments_geo;"))
+            conn.execute(text("""
+                CREATE TABLE assessments_geo AS
+                SELECT
+                    a.*,
+                    COALESCE(m.state, 'Unknown') AS state,
+                    COALESCE(m.district, 'Unknown') AS district
+                FROM assessments a
+                LEFT JOIN place_mapping m ON LOWER(a.place) = LOWER(m.place);
+            """))
+            print("🗺️  Created assessments_geo table with state/district")
+        else:
+            print("⚠️  place_mapping.csv not found — state/district queries won't work")
+            print("   Run: python generate_place_mapping.py")
+            # Create a basic table without mapping
+            conn.execute(text("DROP TABLE IF EXISTS assessments_geo;"))
+            conn.execute(text("""
+                CREATE TABLE assessments_geo AS
+                SELECT a.*, 'Unknown' AS state, 'Unknown' AS district
+                FROM assessments a;
+            """))
 
         conn.execute(text("""
             CREATE TABLE IF NOT EXISTS chat_logs (
@@ -67,20 +109,24 @@ def _ensure_tables(engine):
         count = conn.execute(text("SELECT COUNT(*) FROM assessments")).scalar()
         print(f"✅ Loaded {count} rows into assessments")
 
+    # Compute trends
+    print("📊 Computing per-place trends...")
+    compute_trends(engine)
+
 
 # --------------------------------------------------------------------------
-# 2. NO REFLECTION — Build Metadata by Hand
+# 2. Build Metadata by Hand (no SQLAlchemy reflection)
 # --------------------------------------------------------------------------
 def _build_metadata(engine):
     metadata = MetaData()
 
+    # Build metadata for assessments_geo view
     with engine.begin() as conn:
         rows = conn.execute(text("PRAGMA table_info('assessments')")).fetchall()
 
     cols = []
     for _, name, dtype, *_ in rows:
         dtype = dtype.upper()
-
         if "INT" in dtype:
             cols.append(Column(name, Integer))
         elif "DOUBLE" in dtype or "FLOAT" in dtype:
@@ -88,12 +134,30 @@ def _build_metadata(engine):
         else:
             cols.append(Column(name, String))
 
-    table = Table("assessments", metadata, *cols)
-    return metadata, table
+    # Add state and district columns from the view
+    cols.append(Column("state", String))
+    cols.append(Column("district", String))
+
+    Table("assessments_geo", metadata, *cols)
+
+    # Build metadata for place_trends table
+    trend_cols = [
+        Column("place", String),
+        Column("years_of_data", Integer),
+        Column("extraction_slope", Float),
+        Column("recharge_slope", Float),
+        Column("rainfall_slope", Float),
+        Column("trend_direction", String),
+        Column("projected_deficit", Float),
+        Column("latest_status", String),
+    ]
+    Table("place_trends", metadata, *trend_cols)
+
+    return metadata
 
 
 # --------------------------------------------------------------------------
-# 3. INITIALIZE MODELS (ASYNC-SAFE)
+# 3. INITIALIZE MODELS
 # --------------------------------------------------------------------------
 async def _init_models():
     global _INITIALIZED
@@ -102,22 +166,15 @@ async def _init_models():
 
     load_dotenv()
 
-    key = (
-        os.getenv("GOOGLE_API_KEY")
-        or os.getenv("GEMINI_API_KEY")
-    )
-    if not key:
-        raise RuntimeError("❌ No Gemini API key found")
+    groq_key = os.getenv("GROQ_API_KEY")
+    if not groq_key:
+        raise RuntimeError("❌ No GROQ_API_KEY found in .env")
 
-    os.environ["GOOGLE_API_KEY"] = key
-    print("🔑 Gemini API key loaded")
+    print("🔑 Groq API key loaded")
 
-    # FIXED: Use the ASYNC Google LLM
-    # Using gemini-2.5-flash (Gemini 1.5 models were shut down Sept 2025)
-    Settings.llm = GoogleGenAI(
-        model="gemini-2.5-flash",
-        api_key=key,
-        use_async=True
+    Settings.llm = Groq(
+        model="llama-3.3-70b-versatile",
+        api_key=groq_key,
     )
 
     Settings.embed_model = HuggingFaceEmbedding(
@@ -129,8 +186,57 @@ async def _init_models():
 
 
 # --------------------------------------------------------------------------
-# 4. BUILD ROUTER — NO REFLECTION AT ALL
+# 4. BUILD ROUTER
 # --------------------------------------------------------------------------
+
+TABLE_CONTEXT = """
+You have access to TWO tables in a DuckDB database:
+
+=== TABLE 1: assessments_geo ===
+India's groundwater assessment data at the block/taluk level for years 2021-2024.
+21,142 rows across 7,134 unique places, with state and district mapping.
+
+Columns:
+- place (VARCHAR): Name of the block/taluk/area (e.g. 'waraseoni', 'abohar').
+- state (VARCHAR): Indian state the place belongs to (e.g. 'Rajasthan', 'Tamil Nadu', 'Punjab').
+- district (VARCHAR): District the place belongs to (e.g. 'Nagpur', 'Coimbatore').
+- rainfall (DOUBLE): Annual rainfall in millimeters (mm).
+- groundwater_refilled_total (DOUBLE): Total annual groundwater recharge in hectare-meters (ham).
+- groundwater_refilled_irrigated (DOUBLE): Groundwater recharge from irrigated land areas in ham.
+- groundwater_refilled_nonirrigated (DOUBLE): Groundwater recharge from non-irrigated land areas in ham.
+- groundwater_used_total (DOUBLE): Total annual groundwater extraction/usage in ham.
+- groundwater_used_nonirrigated (DOUBLE): Groundwater used for non-irrigation purposes in ham.
+- groundwater_status (VARCHAR): Classification of groundwater condition. Values: 'safe', 'semi_critical', 'critical', 'over_exploited', 'hilly area', 'Hilly Area', 'salinity', 'unknown'.
+- land_irrigated (DOUBLE): Irrigated land area in hectares.
+- land_nonirrigated (DOUBLE): Non-irrigated land area in hectares.
+- land_total (DOUBLE): Total land area in hectares.
+- year (INTEGER): Assessment year (2021, 2022, 2023, or 2024).
+
+=== TABLE 2: place_trends ===
+Pre-computed trend analysis for each place based on data across years.
+
+Columns:
+- place (VARCHAR): Name of the place (same as in assessments_geo).
+- years_of_data (INTEGER): How many years of data this place has (1-4).
+- extraction_slope (DOUBLE): Change in groundwater extraction per year (ham/year). Positive = increasing extraction.
+- recharge_slope (DOUBLE): Change in groundwater recharge per year (ham/year). Positive = increasing recharge.
+- rainfall_slope (DOUBLE): Change in rainfall per year (mm/year).
+- trend_direction (VARCHAR): Overall trend. Values: 'improving', 'stable', 'declining', 'rapidly_declining', 'insufficient_data'.
+- projected_deficit (DOUBLE): Projected gap between extraction and recharge for the next year (ham).
+- latest_status (VARCHAR): Most recent groundwater_status for this place.
+
+=== QUERY RULES ===
+- Use assessments_geo for current data, filtering, aggregation, state/district queries.
+- Use place_trends for trend analysis, forecasting, which places are getting worse/better.
+- You CAN JOIN assessments_geo with place_trends ON place.
+- groundwater_status values are case-sensitive: 'safe', 'semi_critical', 'critical', 'over_exploited'.
+- Use DISTINCT when counting unique places.
+- State names are proper case (e.g. 'Rajasthan', 'Tamil Nadu', 'Uttar Pradesh').
+- For state-level queries, GROUP BY state.
+- Some state values may be 'Unknown' if mapping was unavailable.
+"""
+
+
 async def build_router():
     global _engine, _router
 
@@ -141,40 +247,48 @@ async def build_router():
         _ensure_tables(_engine)
 
     # Build metadata manually
-    metadata, table = _build_metadata(_engine)
+    metadata = _build_metadata(_engine)
 
-    # Create SQLDatabase with the pre-built metadata
+    # Prevent SQLDatabase from calling metadata.reflect()
+    metadata.reflect = lambda *args, **kwargs: None
+
+    # Create SQLDatabase with both tables
     sql_db = SQLDatabase(
         _engine,
         metadata=metadata,
-        include_tables=["assessments"]
+        include_tables=["assessments_geo", "place_trends"]
     )
 
     base_sql = NLSQLTableQueryEngine(
         sql_database=sql_db,
-        tables=["assessments"]
+        tables=["assessments_geo", "place_trends"],
+        context_str_prefix=TABLE_CONTEXT,
     )
-
-    class SafeSQLEngine:
-        def __init__(self, inner):
-            self.inner = inner
-
-        async def aquery(self, q):
-            return await self.inner.aquery(
-                str(q) + "\n-- Use ONLY assessments table. No JOINs.\n"
-            )
 
     sql_tool = QueryEngineTool.from_defaults(
-        query_engine=SafeSQLEngine(base_sql),
-        description="SQL tool for querying groundwater"
+        query_engine=base_sql,
+        description=(
+            "Use this tool for ANY question about groundwater data, statistics, places, "
+            "states, districts, rainfall, recharge, extraction, land area, groundwater status, "
+            "trends, forecasting, which places are improving or declining, or projected deficits. "
+            "This queries the database with SQL."
+        ),
     )
 
-    glossary = [Document(text="Groundwater categories: safe, semi_critical, critical, over_exploited.")]
-    vect_engine = VectorStoreIndex.from_documents(glossary).as_query_engine()
+    # Load all knowledge base documents
+    glossary_docs = knowledge_base.get_all_documents()
+    vect_engine = VectorStoreIndex.from_documents(glossary_docs).as_query_engine()
 
     vect_tool = QueryEngineTool.from_defaults(
         query_engine=vect_engine,
-        description="Definition lookups"
+        description=(
+            "Use this tool for conceptual/definition questions about: groundwater terms and status categories, "
+            "water quality parameters (pH, TDS, fluoride, arsenic, nitrate, iron), "
+            "WHO/BIS drinking water standards, regional water quality issues in India, "
+            "aquifer types (alluvial, basaltic, crystalline, laterite), well types (dug well, tube well, borewell), "
+            "trend interpretation, remediation methods, or general dataset information. "
+            "Do NOT use this for data queries — use the SQL tool instead."
+        ),
     )
 
     _router = RouterQueryEngine(
