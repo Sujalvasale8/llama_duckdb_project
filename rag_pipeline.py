@@ -35,6 +35,22 @@ _router = None
 # --------------------------------------------------------------------------
 # 1. LOAD CSV → DuckDB
 # --------------------------------------------------------------------------
+def _drop_object(conn, name: str):
+    """Drop a catalog object regardless of whether it exists as a TABLE or VIEW.
+
+    DuckDB's `DROP TABLE IF EXISTS` errors when the object is a VIEW (and vice
+    versa), so we look up the actual type in information_schema first.
+    """
+    row = conn.execute(text(
+        "SELECT table_type FROM information_schema.tables "
+        "WHERE table_schema='main' AND table_name=:n"
+    ), {"n": name}).fetchone()
+    if row is None:
+        return
+    kind = "VIEW" if row[0] == "VIEW" else "TABLE"
+    conn.execute(text(f'DROP {kind} IF EXISTS "{name}";'))
+
+
 def _ensure_tables(engine):
     print("🔄 Loading CSV files...")
 
@@ -47,7 +63,8 @@ def _ensure_tables(engine):
         raise RuntimeError("❌ No groundwater CSV files found in data/ingres/")
 
     with engine.begin() as conn:
-        conn.execute(text("DROP TABLE IF EXISTS assessments;"))
+        _drop_object(conn, "assessments_geo")
+        _drop_object(conn, "assessments")
         conn.execute(text(f"""
             CREATE TABLE assessments AS
             SELECT * FROM read_csv_auto(
@@ -61,7 +78,7 @@ def _ensure_tables(engine):
         # Exclude place_mapping.csv from the glob — load it separately
         mapping_path = Path("Data/ingres/place_mapping.csv")
         if mapping_path.exists():
-            conn.execute(text("DROP TABLE IF EXISTS place_mapping;"))
+            _drop_object(conn, "place_mapping")
             conn.execute(text(f"""
                 CREATE TABLE place_mapping AS
                 SELECT * FROM read_csv_auto(
@@ -73,7 +90,6 @@ def _ensure_tables(engine):
             print(f"📍 Loaded {map_count} place mappings (state/district)")
 
             # Create materialized table joining assessments with place_mapping
-            conn.execute(text("DROP TABLE IF EXISTS assessments_geo;"))
             conn.execute(text("""
                 CREATE TABLE assessments_geo AS
                 SELECT
@@ -88,7 +104,6 @@ def _ensure_tables(engine):
             print("⚠️  place_mapping.csv not found — state/district queries won't work")
             print("   Run: python generate_place_mapping.py")
             # Create a basic table without mapping
-            conn.execute(text("DROP TABLE IF EXISTS assessments_geo;"))
             conn.execute(text("""
                 CREATE TABLE assessments_geo AS
                 SELECT a.*, 'Unknown' AS state, 'Unknown' AS district
